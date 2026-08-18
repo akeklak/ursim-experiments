@@ -1,0 +1,51 @@
+# Normalize line endings. Everything is LF in the repo; Git decides on checkout.
+* text=auto eol=lf
+
+# Explicit binary — never diff, never munge.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.bin   binary
+*.so    binary
+*.o     binary
+
+# Shell scripts and the ELF32 hook sources must stay LF regardless of platform.
+*.sh    text eol=lf
+*.S     text eol=lf
+*.c     text eol=lf
+*.h     text eol=lf
+
+# COLLADA meshes are XML. They are large but they are text, so leave them
+# diffable and let Git's zlib compression do the work.
+*.dae   text eol=lf
+
+# Keep GitHub's language stats about the code, not the vendored UR assets
+# or the lockfile.
+public/ur20/**      linguist-vendored
+package-lock.json   linguist-generated
+drizzle/**          linguist-generated
+
+# --------------------------------------------------------------------------
+# Git LFS is deliberately NOT enabled.
+#
+# The whole history packs to ~7 MiB and the largest single blob is the 1.5 MB
+# UR20 diffuse texture — far under GitHub's 50 MB warning and 100 MB hard
+# limit. LFS would add a required client-side dependency, consume the account's
+# LFS bandwidth quota on every clone and CI run, and make the COLLADA meshes
+# (which are plain XML) undiffable. Net negative at this size.
+#
+# Enable it if this repo starts carrying real payloads — long MuJoCo state
+# recordings, screen captures of PolyScope runs, or extracted URControl
+# binaries. Then run `git lfs install`, uncomment the block below, and migrate
+# with:
+#
+#   git lfs migrate import --include="recordings/**,*.mp4,*.mkv"
+#
+# recordings/**  filter=lfs diff=lfs merge=lfs -text
+# *.mp4          filter=lfs diff=lfs merge=lfs -text
+# *.mkv          filter=lfs diff=lfs merge=lfs -text
+# *.npz          filter=lfs diff=lfs merge=lfs -text
+# --------------------------------------------------------------------------
