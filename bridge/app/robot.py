@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from .external_ft import ExternalFTStream
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,6 +36,8 @@ class URRobot:
         self._remote_warning_sent = False
         self._force_input_enabled = False
         self._control_needs_reconnect = False
+        self._external_ft = ExternalFTStream(host, emit, 500.0)
+        self._last_prepare_status = ""
 
     def _connect_dashboard(self) -> None:
         if self.dashboard is not None:
@@ -44,25 +48,27 @@ class URRobot:
         dashboard.connect()
         self.dashboard = dashboard
 
-    def _prepare_simulator(self) -> None:
-        """Power and release brakes only when explicitly enabled for the URSim service."""
+    def _prepare_simulator(self) -> bool:
+        """Bring the hash-pinned URSim service to RUNNING without UI clicks."""
         if not self.auto_prepare or self.host not in {"ursim", "127.0.0.1", "localhost"}:
-            return
+            return True
         self._connect_dashboard()
         dashboard = self.dashboard
         if dashboard is None:
-            return
+            return False
         mode = dashboard.robotmode()
-        self.emit(f"URSim dashboard · {mode}")
+        if mode != self._last_prepare_status:
+            self.emit(f"URSim dashboard · {mode}")
+            self._last_prepare_status = mode
         if "POWER_OFF" in mode:
             dashboard.powerOn()
             self.emit("URSim power on requested")
-            time.sleep(2.0)
-            mode = dashboard.robotmode()
+            return False
         if "IDLE" in mode or "POWER_ON" in mode:
             dashboard.brakeRelease()
             self.emit("URSim brake release requested")
-            time.sleep(2.0)
+            return False
+        return "RUNNING" in mode
 
     def connect(self) -> bool:
         if self.connected:
@@ -76,6 +82,7 @@ class URRobot:
             self.connected = bool(self.receive.isConnected())
             if self.connected:
                 self.emit("ur_rtde receive connected · actual_q streaming at 500 Hz")
+                self._external_ft.start()
                 try:
                     self._connect_dashboard()
                 except Exception as exc:
@@ -88,6 +95,8 @@ class URRobot:
 
     def disconnect(self) -> None:
         with self._lock:
+            self._disable_external_force_input_unlocked()
+            self._external_ft.stop()
             for interface in (self.control, self.receive, self.dashboard):
                 try:
                     if interface is not None:
@@ -100,6 +109,37 @@ class URRobot:
             self.connected = False
             self._force_input_enabled = False
             self._control_needs_reconnect = False
+
+    def _disable_external_force_input_unlocked(self) -> None:
+        if self.control is None or not self._force_input_enabled:
+            return
+        try:
+            if self.control.ftRtdeInputEnable(False):
+                self._force_input_enabled = False
+                self.emit("External F/T input disabled · draining watchdog state")
+                # The command is synchronous at the RTDE script boundary, but
+                # URControl applies the sensor/watchdog state on a later
+                # controller tick. Keep its 500 Hz input alive through that
+                # transition before allowing disconnect() to close the socket.
+                time.sleep(0.25)
+        except Exception as exc:
+            logger.warning("External F/T disable failed: %s", exc)
+
+    def disable_external_force_input(self) -> None:
+        """Disarm URControl's watchdog before the RTDE stream is stopped."""
+        with self._lock:
+            self._disable_external_force_input_unlocked()
+
+    def stop_control_script(self) -> None:
+        """End the uploaded program so its RTDE watchdog cannot outlive us."""
+        with self._lock:
+            if self.control is None:
+                return
+            try:
+                self.control.stopScript()
+                self.emit("ur_rtde control script stopped · watchdog released")
+            except Exception as exc:
+                logger.warning("RTDE control script stop failed: %s", exc)
 
     def _ensure_control(self) -> bool:
         if self._control_needs_reconnect and self.control is not None:
@@ -125,16 +165,26 @@ class URRobot:
         self._last_control_attempt = now
         try:
             self._connect_dashboard()
+            if not self._prepare_simulator():
+                return False
             if self.dashboard is not None and not self.dashboard.isInRemoteControl():
                 if not self._remote_warning_sent:
-                    self.emit("Switch URSim to Remote Control, then press Start again")
+                    self.emit(
+                        "URSim remote mode is not live · persisted preference is checked separately"
+                    )
                     self._remote_warning_sent = True
                 return False
             self._remote_warning_sent = False
-            self._prepare_simulator()
             import rtde_control
 
-            self.control = rtde_control.RTDEControlInterface(self.host)
+            # external_force_torque belongs to ExternalFTStream's dedicated
+            # recipe. FLAG_NO_EXT_FT prevents this motion interface from also
+            # reserving the same RTDE input variable.
+            flags = (
+                rtde_control.RTDEControlInterface.FLAG_UPLOAD_SCRIPT
+                | rtde_control.RTDEControlInterface.FLAG_NO_EXT_FT
+            )
+            self.control = rtde_control.RTDEControlInterface(self.host, 500.0, flags)
             if self.control.isConnected():
                 self._control_needs_reconnect = False
                 self.emit("ur_rtde control connected · servoJ enabled")
@@ -154,6 +204,7 @@ class URRobot:
             protective_stop = bool(safety_bits & (1 << 2))
             if protective_stop:
                 self._control_needs_reconnect = True
+                self._force_input_enabled = False
             return RobotState(
                 q=q,
                 tcp_pose=list(self.receive.getActualTCPPose()),
@@ -222,13 +273,14 @@ class URRobot:
         if not self.connected or not self._ensure_control() or self.control is None:
             return False
         try:
-            # Prime the register immediately before enabling the controller's
-            # external F/T watchdog, then keep refreshing it every force tick.
-            self.control.setExternalForceTorque([0.0] * 6)
+            if not self._external_ft.start():
+                return False
             enabled = bool(self.control.ftRtdeInputEnable(True))
-            self.control.setExternalForceTorque([0.0] * 6)
-            self.control.forceModeSetDamping(0.18)
-            self.control.forceModeSetGainScaling(0.7)
+            # The simulated contact loop crosses URControl and MuJoCo over two
+            # discrete 500 Hz loops. More damping and a conservative gain keep
+            # the force controller from hunting across the contact boundary.
+            self.control.forceModeSetDamping(0.65)
+            self.control.forceModeSetGainScaling(0.35)
             self._force_input_enabled = enabled
             if enabled:
                 self.emit("External F/T input enabled · MuJoCo wrench feeding URControl")
@@ -237,21 +289,38 @@ class URRobot:
             logger.warning("External F/T enable failed: %s", exc)
             return False
 
+    def set_external_wrench(self, measured_wrench: list[float]) -> bool:
+        """Refresh the MuJoCo wrench and keep URControl's native input armed."""
+        self._external_ft.set_wrench(measured_wrench)
+        if not self._external_ft.start():
+            return False
+        return self._enable_force_input()
+
     def force_step(
         self,
         selection: list[int],
         requested_wrench: list[float],
-        measured_wrench: list[float],
         limits: list[float],
-        use_external_force: bool = False,
+        allow_reconnect: bool = True,
     ) -> bool:
-        if not self.connected or not self._ensure_control() or self.control is None:
+        if not self.connected:
             return False
-        try:
-            if use_external_force:
-                if not self._enable_force_input():
+        if allow_reconnect:
+            if not self._ensure_control() or self.control is None:
+                return False
+        else:
+            # Once a force episode has started, a dead program is terminal for
+            # that episode. This branch must never call _ensure_control(),
+            # because doing so would upload a new RTDE program behind the
+            # user's back after URControl rejected the old one.
+            if self.control is None:
+                return False
+            try:
+                if not self.control.isConnected() or not self.control.isProgramRunning():
                     return False
-                self.control.setExternalForceTorque(measured_wrench)
+            except Exception:
+                return False
+        try:
             return bool(
                 self.control.forceMode(
                     [0.0] * 6,
@@ -267,30 +336,9 @@ class URRobot:
 
     def force_stop(self) -> None:
         if self.control is None:
-            self._force_input_enabled = False
             return
         with self._lock:
             try:
                 self.control.forceModeStop()
             except Exception as exc:
                 logger.warning("forceModeStop failed: %s", exc)
-            try:
-                self.control.ftRtdeInputEnable(False)
-            except Exception as exc:
-                logger.warning("External F/T disable failed: %s", exc)
-            self._force_input_enabled = False
-
-    def trigger_protective_stop(self) -> bool:
-        if not self.connected or not self._ensure_control() or self.control is None:
-            return False
-        try:
-            stopped = bool(self.control.triggerProtectiveStop())
-            if stopped:
-                # URControl terminates the uploaded RTDE script on a p-stop
-                # while the socket can still report connected. The next motion
-                # must create a fresh interface and upload a new script.
-                self._control_needs_reconnect = True
-            return stopped
-        except Exception as exc:
-            logger.warning("triggerProtectiveStop failed: %s", exc)
-            return False

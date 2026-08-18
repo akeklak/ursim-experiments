@@ -10,13 +10,17 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
+from .joint_dynamics import from_environment
 from .physics import BOX_START, UR20Twin
 from .robot import RobotState, URRobot
 
 logger = logging.getLogger(__name__)
 
-HOME_Z = 0.23
-CONTACT_FILTER_SECONDS = 0.02
+# The corrected staging pose places the flange at about 0.413 m. Keeping Home
+# at 0.410 m provides real clearance above the 0.160 m box plus the 0.140 m J6
+# collision cylinder. Home always takes max(HOME_Z, current_z), so it can never
+# command a downward move.
+HOME_Z = 0.41
 
 
 @dataclass(slots=True)
@@ -43,6 +47,9 @@ class Telemetry:
     wrench: list[float] = field(default_factory=lambda: [0.0] * 6)
     contactForce: float = 0.0
     robotGroundForce: float = 0.0
+    externalFTActive: bool = False
+    dynamicsCouplingActive: bool = False
+    dynamicsHookStatus: int = 0
 
 
 def _rotation_from_vector(rotation_vector: list[float]) -> np.ndarray:
@@ -77,6 +84,7 @@ class Runtime:
             self.emit,
             auto_prepare=os.environ.get("AUTO_PREPARE_URSIM", "false").lower() == "true",
         )
+        self._dynamics = from_environment()
 
     def emit(self, message: str) -> None:
         logger.info(message)
@@ -94,8 +102,13 @@ class Runtime:
         if self._thread:
             self._thread.join(timeout=3)
         self._robot.force_stop()
+        # Do this while the dedicated RTDE socket is still delivering packets;
+        # otherwise URControl correctly reports C207 when the process exits.
+        self._robot.disable_external_force_input()
         self._robot.servo_stop()
+        self._robot.stop_control_script()
         self._robot.disconnect()
+        self._dynamics.close()
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -133,10 +146,8 @@ class Runtime:
         experiment = "idle"
         stop_cause = ""
         home_target_z = HOME_Z
-        threshold_since: float | None = None
-        last_pstop_attempt = 0.0
-        pstop_latched = False
         pending_home = False
+        force_command_started = False
 
         while not self._stop.is_set():
             tick = time.perf_counter()
@@ -152,6 +163,17 @@ class Runtime:
             robot_state = self._robot.read()
             q = robot_state.q if robot_state else self.telemetry.q
             physics = twin.sync(q)
+            contact_torque = twin.joint_torques_for_wrench(physics.wrench_world)
+            self._dynamics.publish(
+                np.asarray(physics.wrench_world, dtype=float), contact_torque, period
+            )
+            dynamics_active, dynamics_status = self._dynamics.status()
+            measured_wrench = (
+                _wrench_in_tcp(robot_state, physics.wrench_world) if robot_state else [0.0] * 6
+            )
+            external_ft_active = False
+            if robot_state and not robot_state.protective_stop:
+                external_ft_active = self._robot.set_external_wrench(measured_wrench)
 
             if request == "home":
                 if robot_state and robot_state.protective_stop:
@@ -160,6 +182,7 @@ class Runtime:
                 elif robot_state and robot_state.tcp_pose[2] >= HOME_Z - 0.005:
                     pending_home = False
                     experiment = "home"
+                    stop_cause = ""
                     self.emit("Already at Home")
                 elif experiment == "homing" and robot_state and robot_state.program_running:
                     self.emit("Home already moving")
@@ -177,6 +200,7 @@ class Runtime:
                     elif experiment == "slide":
                         self._robot.force_stop()
                     experiment = "press"
+                    force_command_started = False
                     stop_cause = ""
                     self.emit("Press · force mode straight down")
             elif request == "slide" and robot_state and not robot_state.protective_stop:
@@ -189,6 +213,7 @@ class Runtime:
                     elif experiment == "press":
                         self._robot.force_stop()
                     experiment = "slide"
+                    force_command_started = False
                     stop_cause = ""
                     self.emit("Slide · force mode along ground X")
             elif request == "stop":
@@ -197,8 +222,8 @@ class Runtime:
                     self._robot.linear_stop()
                 elif experiment in {"slide", "press"}:
                     self._robot.force_stop()
+                force_command_started = False
                 experiment = "idle"
-                threshold_since = None
                 self.emit("Contact experiment stopped")
             elif request == "reset":
                 twin.reset_box()
@@ -206,16 +231,15 @@ class Runtime:
 
             protective_stop = robot_state.protective_stop if robot_state else False
             if protective_stop and experiment != "protective_stop":
+                force_command_started = False
                 experiment = "protective_stop"
-                stop_cause = stop_cause or "URControl native stop"
-                threshold_since = None
-                if physics.contact_force > 220.0:
-                    pstop_latched = True
+                stop_cause = stop_cause or "URControl safety system"
                 self.emit(f"URControl protective stop · {stop_cause}")
 
             if pending_home and robot_state and not protective_stop:
                 if experiment in {"slide", "press"}:
                     self._robot.force_stop()
+                force_command_started = False
                 home_target_z = max(HOME_Z, float(robot_state.tcp_pose[2]))
                 target_pose = list(robot_state.tcp_pose)
                 target_pose[2] = home_target_z
@@ -230,49 +254,65 @@ class Runtime:
                     experiment = "home"
                     self.emit("Home reached")
 
-                measured_wrench = _wrench_in_tcp(robot_state, physics.wrench_world)
+                # A force-mode envelope error terminates the uploaded RTDE
+                # program. Never turn that into a reconnect/re-upload loop:
+                # repeated program starts can themselves trip URControl's
+                # position/velocity sanity checks. Latch the experiment off
+                # and wait for an explicit Home/Press/Slide command.
+                if (
+                    experiment in {"slide", "press"}
+                    and force_command_started
+                    and not robot_state.program_running
+                ):
+                    self._robot.force_stop()
+                    force_command_started = False
+                    experiment = "force_mode_stopped"
+                    stop_cause = "URControl force_mode program stopped"
+                    self.emit(
+                        "Force mode stopped by URControl · command latched off (no automatic retry)"
+                    )
+
                 if experiment == "slide":
+                    already_started = force_command_started
                     active = self._robot.force_step(
                         [1, 0, 0, 0, 0, 0],
                         [-25.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                        measured_wrench,
                         [0.08, 0.035, 0.035, 0.20, 0.20, 0.20],
+                        allow_reconnect=not already_started,
                     )
+                    if already_started and not active:
+                        self._robot.force_stop()
+                        force_command_started = False
+                        experiment = "force_mode_stopped"
+                        stop_cause = "URControl force_mode program stopped"
+                        self.emit(
+                            "Force mode stopped by URControl · command latched off (no automatic retry)"
+                        )
+                    else:
+                        force_command_started = force_command_started or active
                     if active and physics.box_position[0] > 1.15:
                         self._robot.force_stop()
+                        force_command_started = False
                         experiment = "complete"
                         self.emit("Slide complete · box moved 300 mm without a stop")
                 elif experiment == "press":
-                    self._robot.force_step(
+                    already_started = force_command_started
+                    active = self._robot.force_step(
                         [0, 0, 1, 0, 0, 0],
                         [0.0, 0.0, -300.0, 0.0, 0.0, 0.0],
-                        measured_wrench,
                         [0.02, 0.02, 0.035, 0.15, 0.15, 0.15],
+                        allow_reconnect=not already_started,
                     )
-
-            # J6 contact and the force threshold are global—not gated by a
-            # motion state. Only solver impulses shorter than 20 ms are ignored.
-            if physics.contact_force < 200.0:
-                threshold_since = None
-                pstop_latched = False
-            elif physics.contact_force <= 220.0:
-                threshold_since = None
-            elif robot_state and not protective_stop and not pstop_latched:
-                threshold_since = threshold_since or tick
-                if (
-                    tick - threshold_since >= CONTACT_FILTER_SECONDS
-                    and experiment != "stop_requested"
-                    and tick - last_pstop_attempt >= 0.25
-                ):
-                    last_pstop_attempt = tick
-                    stop_cause = "MuJoCo 220 N threshold → ur_rtde test stop"
-                    self._robot.force_stop()
-                    if self._robot.trigger_protective_stop():
-                        pstop_latched = True
-                        experiment = "stop_requested"
-                        self.emit(stop_cause)
-            elif protective_stop:
-                threshold_since = None
+                    if already_started and not active:
+                        self._robot.force_stop()
+                        force_command_started = False
+                        experiment = "force_mode_stopped"
+                        stop_cause = "URControl force_mode program stopped"
+                        self.emit(
+                            "Force mode stopped by URControl · command latched off (no automatic retry)"
+                        )
+                    else:
+                        force_command_started = force_command_started or active
 
             elapsed = max(tick - last_tick, 1e-6)
             filtered_hz = filtered_hz * 0.9 + (1.0 / elapsed) * 0.1
@@ -297,6 +337,9 @@ class Runtime:
                     wrench=physics.wrench_world,
                     contactForce=physics.contact_force,
                     robotGroundForce=physics.robot_ground_force,
+                    externalFTActive=external_ft_active,
+                    dynamicsCouplingActive=dynamics_active,
+                    dynamicsHookStatus=dynamics_status,
                 )
 
             deadline += period

@@ -1,0 +1,18 @@
+services:
+  ursim:
+    build:
+      context: ./ursim_patch
+      dockerfile: Dockerfile.dynamics
+    image: contact-lab-ursim-joint-dynamics:5.25.2
+    volumes:
+      - urcontrol_coupling:/contact-coupling
+
+  bridge:
+    environment:
+      URCONTROL_DYNAMICS_COUPLING: "true"
+      URCONTROL_DYNAMICS_PATH: /contact-coupling/state.bin
+    volumes:
+      - urcontrol_coupling:/contact-coupling
+
+volumes:
+  urcontrol_coupling:

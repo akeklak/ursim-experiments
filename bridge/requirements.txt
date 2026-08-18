@@ -3,4 +3,5 @@ mujoco>=3.2,<4
 numpy>=2,<3
 robot-descriptions>=1.18,<2
 ur-rtde>=1.6,<2
+UrRtde @ git+https://github.com/UniversalRobots/RTDE_Python_Client_Library.git@3b1a2da3e7291910952ca590269bcee49dc90909
 uvicorn[standard]>=0.34,<1

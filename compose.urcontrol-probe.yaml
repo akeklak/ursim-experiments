@@ -1,0 +1,7 @@
+services:
+  ursim:
+    build:
+      context: ./ursim_patch
+      args:
+        URCONTROL_PATCH_MODE: current-residual-probe
+    image: contact-lab-ursim-current-residual:5.25.2

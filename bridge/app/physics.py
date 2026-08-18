@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import mujoco
 import numpy as np
@@ -10,6 +11,9 @@ BOX_START = (0.85, 0.2, 0.08)
 BOX_HALF_SIZE = (0.09, 0.09, 0.08)
 J6_COLLIDER_RADIUS = 0.05
 J6_COLLIDER_HALF_LENGTH = 0.07
+CONTACT_TIME_CONSTANT = 0.025
+CONTACT_DAMPING_RATIO = 1.5
+WRENCH_FILTER_TIME_CONSTANT = 0.006
 
 # Dedicated contact categories keep the arm out of the floor without letting
 # the end-link collider disturb the box while a test is being staged.
@@ -75,7 +79,11 @@ class UR20Twin:
         box.contype = BOX_CATEGORY
         box.conaffinity = GROUND_CATEGORY | J6_CATEGORY
         box.friction = [0.65, 0.01, 0.001]
-        box.solref = [0.008, 1.0]
+        # The proxy is infinitely stiff kinematically, so a three-timestep
+        # contact (the old 6 ms setting) produced visible contact chatter.
+        # A critically damped-ish 25 ms contact still feels firm at 500 Hz,
+        # but gives the external UR force loop enough phase margin to settle.
+        box.solref = [CONTACT_TIME_CONSTANT, CONTACT_DAMPING_RATIO]
 
         # This fitted cylinder follows the final J6 link. Its flat face ends at
         # the flange origin and its body extends 140 mm back along tool Z,
@@ -93,7 +101,7 @@ class UR20Twin:
         tcp_geom.contype = J6_CATEGORY
         tcp_geom.conaffinity = GROUND_CATEGORY | BOX_CATEGORY
         tcp_geom.friction = [0.8, 0.01, 0.001]
-        tcp_geom.solref = [0.006, 1.0]
+        tcp_geom.solref = [CONTACT_TIME_CONSTANT, CONTACT_DAMPING_RATIO]
 
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
@@ -134,6 +142,7 @@ class UR20Twin:
         self._box_qpos_address = int(self.model.jnt_qposadr[box_joint_id])
         self._box_dof_address = int(self.model.jnt_dofadr[box_joint_id])
         self._filtered_wrench = np.zeros(6, dtype=float)
+        self._tcp_jacobian = np.zeros((6, 6), dtype=float)
         self.reset_box()
         self.sync([0.0] * 6)
 
@@ -162,6 +171,17 @@ class UR20Twin:
         tcp_quaternion = np.zeros(4, dtype=float)
         mujoco.mju_mat2Quat(tcp_quaternion, rotation.reshape(-1))
         self.data.mocap_quat[self._tcp_mocap_id] = tcp_quaternion
+        jacobian_position = np.zeros((3, self.model.nv), dtype=float)
+        jacobian_rotation = np.zeros((3, self.model.nv), dtype=float)
+        mujoco.mj_jacBody(
+            self.model,
+            self.data,
+            jacobian_position,
+            jacobian_rotation,
+            self._tool_body_id,
+        )
+        robot_dofs = np.asarray(self._dof_addresses, dtype=int)
+        self._tcp_jacobian = np.vstack((jacobian_position, jacobian_rotation))[:, robot_dofs]
         mujoco.mj_step(self.model, self.data)
 
         force_world = np.zeros(3, dtype=float)
@@ -192,7 +212,8 @@ class UR20Twin:
         torque_norm = np.linalg.norm(raw_wrench[3:])
         if torque_norm > 40.0:
             raw_wrench[3:] *= 40.0 / torque_norm
-        self._filtered_wrench += 0.18 * (raw_wrench - self._filtered_wrench)
+        filter_alpha = 1.0 - math.exp(-self.model.opt.timestep / WRENCH_FILTER_TIME_CONSTANT)
+        self._filtered_wrench += filter_alpha * (raw_wrench - self._filtered_wrench)
 
         address = self._box_qpos_address
         box_position = self.data.qpos[address : address + 3].copy()
@@ -206,3 +227,17 @@ class UR20Twin:
             contact_force=float(np.linalg.norm(self._filtered_wrench[:3])),
             robot_ground_force=min(robot_ground_force, 1000.0),
         )
+
+    def joint_torques_for_wrench(self, wrench_world: list[float]) -> np.ndarray:
+        """Map a world-frame TCP wrench into the six UR20 joints."""
+        wrench = np.asarray(wrench_world, dtype=float)
+        if wrench.shape != (6,):
+            raise ValueError("TCP wrench must contain six values")
+        return self._tcp_jacobian.T @ wrench
+
+    def tcp_velocity(self, joint_velocity: list[float]) -> np.ndarray:
+        """Return world-frame TCP linear/angular velocity from joint velocity."""
+        velocity = np.asarray(joint_velocity, dtype=float)
+        if velocity.shape != (6,):
+            raise ValueError("joint velocity must contain six values")
+        return self._tcp_jacobian @ velocity

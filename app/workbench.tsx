@@ -24,6 +24,9 @@ type Telemetry = {
   wrench: number[];
   contactForce: number;
   robotGroundForce: number;
+  externalFTActive: boolean;
+  dynamicsCouplingActive: boolean;
+  dynamicsHookStatus: number;
 };
 
 const HOME_Q = [-1.5708, -1.5708, 1.5708, -1.5708, -1.5708, 0];
@@ -45,6 +48,9 @@ const EMPTY: Telemetry = {
   wrench: [0, 0, 0, 0, 0, 0],
   contactForce: 0,
   robotGroundForce: 0,
+  externalFTActive: false,
+  dynamicsCouplingActive: false,
+  dynamicsHookStatus: 0,
 };
 const ROBOT_MODES: Record<number, string> = {
   0: "Disconnected", 1: "Confirm safety", 2: "Booting", 3: "Power off",
@@ -603,7 +609,7 @@ export default function Workbench() {
   const connected = bridgeOnline && telemetry.urConnected;
   const mode = ROBOT_MODES[telemetry.robotMode] ?? `Mode ${telemetry.robotMode}`;
   const experimentLabel = EXPERIMENT_LABELS[telemetry.experiment] ?? telemetry.experiment;
-  const atHome = telemetry.tcpPosition[2] >= 0.224
+  const atHome = telemetry.tcpPosition[2] >= 0.405
     && !telemetry.motionCommanded
     && !telemetry.protectiveStop;
 
@@ -658,7 +664,7 @@ export default function Workbench() {
           <div className={`force-overlay ${telemetry.protectiveStop ? "stopped" : ""}`}>
             <div><span>TCP contact</span><strong>{telemetry.contactForce.toFixed(1)} N</strong></div>
             <div><span>MuJoCo box</span><strong>{((telemetry.boxPosition[0] - 0.85) * 1000).toFixed(0)} mm</strong></div>
-            <div><span>Controller</span><strong>{telemetry.stopCause || (telemetry.protectiveStop ? "Protective stop" : "Normal")}</strong></div>
+            <div><span>Controller</span><strong>{telemetry.stopCause || (telemetry.protectiveStop ? "Protective stop" : telemetry.dynamicsHookStatus === 3 ? "Joint dynamics contact" : telemetry.dynamicsCouplingActive ? "Joint dynamics armed" : telemetry.externalFTActive ? "Native F/T armed" : "F/T stream offline")}</strong></div>
           </div>
         </div>
       </section>

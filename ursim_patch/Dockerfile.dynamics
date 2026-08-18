@@ -1,0 +1,31 @@
+FROM debian:bookworm-slim AS hook-build
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       gcc-multilib libc6-dev-i386 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY contact_coupling.h urcontrol_contact_hook.c urcontrol_contact_hook.S ./
+RUN gcc -m32 -O2 -fPIC -fvisibility=hidden -shared \
+      -Wl,-z,relro,-z,now,-soname,liburcontrol_contact_hook.so \
+      -o /liburcontrol_contact_hook.so \
+      urcontrol_contact_hook.S urcontrol_contact_hook.c \
+    && readelf -h /liburcontrol_contact_hook.so | grep -q 'Class:.*ELF32' \
+    && readelf -Ws /liburcontrol_contact_hook.so | grep -q 'GLOBAL.*clock_gettime'
+
+FROM universalrobots/ursim_e-series:5.25.2
+
+COPY --from=hook-build /liburcontrol_contact_hook.so /ursim/liburcontrol_contact_hook.so
+COPY run_urcontrol_with_hook.sh /ursim/URControl.with-contact-dynamics
+
+RUN echo 'ff8a793ae5e73113a5f16dd281686107e75568dec2e1c042a85fdde3484cf5a5  /ursim/URControl' \
+      | sha256sum -c - \
+    && mv /ursim/URControl /ursim/URControl.stock-5.25.2 \
+    && mv /ursim/URControl.with-contact-dynamics /ursim/URControl \
+    && chmod 0755 /ursim/URControl /ursim/URControl.stock-5.25.2 \
+    && sha256sum /ursim/URControl.stock-5.25.2 /ursim/liburcontrol_contact_hook.so
+
+LABEL org.opencontainers.image.title="URSim UR20 MuJoCo joint-dynamics research hook" \
+      io.contact-lab.scope="URSim 5.25.2 simulated -r mode only" \
+      io.contact-lab.stock-sha256="ff8a793ae5e73113a5f16dd281686107e75568dec2e1c042a85fdde3484cf5a5"
