@@ -1,0 +1,39 @@
+name: contact-lab
+
+services:
+  ursim:
+    image: universalrobots/ursim_e-series:5.25.2
+    platform: linux/amd64
+    environment:
+      ROBOT_MODEL: UR20
+    ports:
+      - "127.0.0.1:5900:5900"
+      - "127.0.0.1:6080:6080"
+      - "127.0.0.1:29999:29999"
+      - "127.0.0.1:30001-30004:30001-30004"
+    volumes:
+      - ursim_programs:/ursim/programs
+      - ursim_gui:/ursim/GUI
+      - ursim_polyscope:/ursim/.polyscope
+      - ursim_control:/ursim/.urcontrol
+    restart: unless-stopped
+
+  bridge:
+    build:
+      context: ./bridge
+    environment:
+      UR_HOST: ursim
+      LOOP_HZ: "500"
+      AUTO_PREPARE_URSIM: "true"
+      MODEL: ur20
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      - ursim
+    restart: unless-stopped
+
+volumes:
+  ursim_programs:
+  ursim_gui:
+  ursim_polyscope:
+  ursim_control:
